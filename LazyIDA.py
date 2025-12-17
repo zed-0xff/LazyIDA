@@ -2,10 +2,20 @@ from __future__ import division
 from __future__ import print_function
 from struct import unpack
 
-import idaapi
-import idautils
-import idc
-import ida_pro
+import re
+
+# this plugin requires IDA 7.4 or newer
+try:
+    import idaapi
+    import idautils
+    import idc
+    import ida_funcs
+    import ida_hexrays
+    import ida_kernwin
+    import ida_pro
+    import ida_typeinf
+
+    SUPPORTED_IDA = ida_pro.IDA_SDK_VERSION >= 740
 
 if idaapi.is_idaq():
     if ida_pro.IDA_SDK_VERSION >= 920:
@@ -30,6 +40,10 @@ ACTION_HX_COPYFO = "lazyida:hx_copyfo"
 ACTION_HX_COPYNAME = "lazyida:hx_copyname"
 ACTION_HX_GOTOCLIPEA = "lazyida:hx_gotoclipea"
 ACTION_HX_GOTOCLIPFO = "lazyida:hx_gotoclipfo"
+ACTION_HX_SETPREFIX = "lazyida:hx_setprefix"
+ACTION_HX_SETPARENTPREFIX = "lazyida:hx_setparentprefix"
+ACTION_HX_RENAMEFUNC= "lazyida:hx_renamefunc"
+ACTION_HX_AUTO_FIX_FUNC = "lazyida:hx_auto_fix_func"
 
 u16 = lambda x: unpack("<H", x)[0]
 u32 = lambda x: unpack("<I", x)[0]
@@ -59,6 +73,183 @@ def parse_location(loc, is_fo=False):
         except:
             return idaapi.BADADDR
     return loc, is_named, ascii_text
+
+def replace_nonprintables_with_space(s):
+    # Replace all consecutive non-printable characters with a space
+    return re.sub(r'[^\x20-\x7E]+', ' ', s)
+
+# ea can either be ea or ida_hexrays.cfuncptr_t
+def get_func_this_type(ea):
+    if isinstance(ea, ida_hexrays.cfuncptr_t):
+        cfunc = ea
+    else:
+        cfunc = ida_hexrays.decompile(ea)
+        if not cfunc:
+            print(f"Failed to decompile function at {ea:#x}.")
+            return
+
+    # Get the current function type
+    func_tinfo = cfunc.type
+    if not func_tinfo.is_func():
+        print(f"Function type at {ea:#x} is invalid.")
+        return
+
+    # Check if the calling convention is __thiscall
+    func_details = ida_typeinf.func_type_data_t()
+    if not func_tinfo.get_func_details(func_details):
+        print("Failed to get function details.")
+        return
+
+    type = func_details[0].type
+    if type == None or type.is_unknown() or not type.is_correct():
+        return
+
+    return type.dstr()
+
+# new_type can either be string or tinfo_t
+def try_set_first_arg_type(ea, new_type):
+    # Decompile the function
+    cfunc = ida_hexrays.decompile(ea)
+    if not cfunc:
+        print(f"Failed to decompile function at {ea:#x}.")
+        return
+
+    # TODO: get calling convention in a better way
+    dcl = cfunc.print_dcl()
+    if not ('__thiscall ' in dcl or '__fastcall ' in dcl):
+        return
+
+    # Get the current function type
+    func_tinfo = cfunc.type
+    if not func_tinfo.is_func():
+        print(f"Function type at {ea:#x} is invalid.")
+        return
+
+    # Check if the calling convention is __thiscall
+    func_details = ida_typeinf.func_type_data_t()
+    if not func_tinfo.get_func_details(func_details):
+        print("Failed to get function details.")
+        return
+
+    # not in IDA9
+    #calling_convention = func_details.cc
+    #if calling_convention != ida_typeinf.CM_CC_THISCALL and calling_convention != ida_typeinf.CM_CC_FASTCALL:
+    #    print(f"[?] Function at {ea:#x} does not use __thiscall convention.")
+    #    return
+
+    new_arg_name = None
+    new_arg_type = None
+
+    if isinstance(new_type, str):
+        # Parse the new argument type
+        new_arg_type = ida_typeinf.tinfo_t()
+        til = ida_typeinf.get_idati()
+        type_decl = f"{new_type};"
+        parsed = ida_typeinf.idc_parse_decl(til, type_decl, 1)
+        if parsed is None:
+            print(f"[?] Failed to parse type: {new_type}")
+            return
+
+        if not new_arg_type.deserialize(til, parsed[1], None, None):
+            print(f"Failed to deserialize type: {new_type}")
+            return
+    elif isinstance(new_type, ida_typeinf.tinfo_t):
+        new_arg_type = new_type
+
+    # Get the current type of the first argument
+    cur_arg_type = func_details[0].type
+    if cur_arg_type.equals_to(new_arg_type):
+        return
+
+    # Change the first argument's type
+    func_details[0].type = new_arg_type
+
+    # Change the first argument's name
+    if new_arg_name:
+        func_details[0].name = new_arg_name
+    elif func_details[0].name == "a1" or func_details[0].name == "result":
+        func_details[0].name = "this"
+
+    # Create the new function type
+    new_func_tinfo = ida_typeinf.tinfo_t()
+    if not new_func_tinfo.create_func(func_details):
+        print("Failed to create new function type.")
+        return
+
+    # print(f"[d] ea={ea}, tinfo={new_func_tinfo}, new_arg_name={new_arg_name}, new_arg_type={new_arg_type}")
+    if idaapi.apply_tinfo(ea, new_func_tinfo, idaapi.TINFO_GUESSED):
+        ida_hexrays.decompile(ea) # update refs without opening the func
+        return True
+
+def recursive_decompile(ea=None, depth=1, visited=None):
+    """
+    Process the given function and recursively process functions it calls using both
+    assembly and pseudocode.
+
+    Args:
+        ea (int): Address of the function to process.
+        depth (int): Depth of recursion. If 0, stop recursion.
+        visited (set): Set of already visited functions to avoid loops.
+    """
+
+    is_root = False
+    if visited is None:
+        is_root = True
+        visited = set()  # Initialize the visited set on the first call
+        if ea is None:
+            # decompile currently open hexrays function
+            viewer = idaapi.get_current_viewer()
+            vdui = idaapi.get_widget_vdui(viewer)
+            ea = vdui.cfunc.entry_ea
+            if ea == idaapi.BADADDR:
+                print("[!] cannot get current ea")
+
+    if depth < 0 or ea in visited:
+        return
+
+    # Mark the function as visited
+    visited.add(ea)
+
+    # Get the name of the current function for display
+    func_name = idc.get_func_name(ea)
+    print(f"[.] {hex(ea)}: #{func_name}")
+
+    # --- Process via Assembly ---
+    func = idaapi.get_func(ea)
+    if func:
+        current_ea = func.start_ea
+        while current_ea < func.end_ea:
+            insn = idaapi.insn_t()
+            if idaapi.decode_insn(insn, current_ea):
+                if insn.itype in [idaapi.NN_call, idaapi.NN_callni, idaapi.NN_callfi]:
+                    target_ea = insn.Op1.addr
+                    target_func = idaapi.get_func(target_ea)
+                    if target_func:
+                        recursive_decompile(target_func.start_ea, depth - 1, visited)
+            current_ea = idc.next_head(current_ea, func.end_ea)
+
+    # --- Process via Pseudocode ---
+    if ida_hexrays.init_hexrays_plugin():
+        try:
+            cfunc = ida_hexrays.decompile(ea)
+            for stmt in cfunc.get_pseudocode():
+                if hasattr(stmt, 'op') and stmt.op == ida_hexrays.cot_call:
+                    called_func = stmt.x.obj_ea
+                    if called_func != idaapi.BADADDR:
+                        target_func = idaapi.get_func(called_func)
+                        if target_func:
+                            recursive_decompile(target_func.start_ea, depth - 1, visited)
+        except ida_hexrays.DecompilationFailure:
+            print(f"[!] {hex(ea)}: #{func_name} decompilation failed")
+
+    if is_root:
+        # update hexrays window
+        viewer = idaapi.get_current_viewer()
+        vdui = idaapi.get_widget_vdui(viewer)
+        if vdui:
+            vdui.refresh_view(True)
+            return True
+
 
 class VulnChoose(idaapi.Choose):
     """
@@ -404,6 +595,20 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
                 else:
                     print("Goto location 0x%X (FO)" % idaapi.get_fileregion_offset(loc))
                 idc.jumpto(loc)
+        elif self.action == ACTION_HX_SETPREFIX:
+            vdui = idaapi.get_widget_vdui(ctx.widget)
+            self.set_prefix(vdui)
+            vdui.refresh_ctext()
+        elif self.action == ACTION_HX_SETPARENTPREFIX:
+            vdui = idaapi.get_widget_vdui(ctx.widget)
+            self.set_parent_prefix(vdui)
+            vdui.refresh_ctext()
+        elif self.action == ACTION_HX_RENAMEFUNC:
+            vdui = idaapi.get_widget_vdui(ctx.widget)
+            self.rename_func(vdui)
+        elif self.action == ACTION_HX_AUTO_FIX_FUNC:
+            vdui = idaapi.get_widget_vdui(ctx.widget)
+            self.auto_fix_func(vdui)
         else:
             return 0
 
@@ -464,6 +669,91 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
                 return vu.refresh_view(True)
 
         return False
+
+    # copy current function prefix to a called one
+    def set_prefix(self, vu):
+        cur_func_name = ida_funcs.get_func_name(vu.cfunc.entry_ea)
+        if not '::' in cur_func_name:
+            print(f"[?] current function {cur_func_name} has no prefix")
+            return False
+        prefix = '::'.join(cur_func_name.split('::')[:-1])
+        if vu.item.citype == idaapi.VDI_EXPR and vu.item.e.is_expr() and vu.item.e.type.is_funcptr():
+            # call xxx
+            ea = vu.item.get_ea()
+
+            func = idaapi.get_func(ea)
+            if func:
+                old_name = ida_funcs.get_func_name(ea)
+                new_name = prefix + '::' + old_name.split('::')[-1]
+                try_set_first_arg_type(ea, get_func_this_type(vu.cfunc))
+                return idaapi.set_name(ea, new_name, idaapi.SN_FORCE)
+
+    # copy called function prefix to the callee
+    def set_parent_prefix(self, vu):
+        if vu.item.citype == idaapi.VDI_EXPR and vu.item.e.is_expr() and vu.item.e.type.is_funcptr():
+            # call xxx
+            ea = vu.item.get_ea()
+
+            func = idaapi.get_func(ea)
+            if func:
+                cur_func_name = ida_funcs.get_func_name(ea)
+                if not '::' in cur_func_name:
+                    print(f"[?] called function {cur_func_name} has no prefix")
+                    return False
+
+                prefix = '::'.join(cur_func_name.split('::')[:-1])
+                old_name = ida_funcs.get_func_name(vu.cfunc.entry_ea)
+                new_name = prefix + '::' + old_name.split('::')[-1]
+                try_set_first_arg_type(vu.cfunc.entry_ea, get_func_this_type(func))
+                if idaapi.set_name(vu.cfunc.entry_ea, new_name, idaapi.SN_FORCE):
+                    vu.refresh_view(True)
+                    return True
+
+    # rename current function based on highlighted word
+    def rename_func(self, vu):
+        w = ida_kernwin.get_current_widget()
+        hl = idaapi.get_highlight(idaapi.get_current_viewer())
+        if not hl:
+            print("[?] no word at cursor")
+            return
+
+        hlword = hl[0]
+
+        new_name = None
+        a = replace_nonprintables_with_space(vu.item.e.print1(None)).split(' ')
+        for word in a:
+            if hlword in word:
+                new_name = word.strip("().!:\"'").replace(".", "::")
+
+        if not new_name:
+            print(f"[?] failed to find '{hlword}' in {a}")
+            return
+
+        if new_name.startswith("%s::"):
+            new_name = new_name[3:]
+
+        if not '::' in new_name:
+            # partial rename
+            cur_func_name = ida_funcs.get_func_name(vu.cfunc.entry_ea)
+            if '::' in cur_func_name:
+                prefix = '::'.join(cur_func_name.split('::')[:-1])
+                new_name = prefix + '::' + new_name
+
+        new_type = '::'.join(new_name.split('::')[:-1]) + '*'
+        if new_type != '*':
+            try_set_first_arg_type(vu.cfunc.entry_ea, new_type)
+            idaapi.set_name(vu.cfunc.entry_ea, new_name, idaapi.SN_FORCE)
+            vu.refresh_view(True)
+
+    def auto_fix_func(self, vu):
+        recursive_decompile(vu.cfunc.entry_ea, depth=1)
+        cur_func_name = ida_funcs.get_func_name(vu.cfunc.entry_ea)
+        if '::' in cur_func_name:
+            type_name = '::'.join(cur_func_name.split('::')[:-1]) + '*'
+            try_set_first_arg_type(vu.cfunc.entry_ea, type_name)
+            recursive_decompile(vu.cfunc.entry_ea, depth=1)
+            vu.refresh_view(True)
+
 
 class UI_Hook(idaapi.UI_Hooks):
     def __init__(self):
@@ -609,6 +899,10 @@ class LazyIDA_t(idaapi.plugin_t):
                 idaapi.action_desc_t(ACTION_HX_GOTOCLIPEA, "Goto clipboard EA", hexrays_action_handler_t(ACTION_HX_GOTOCLIPEA), "Shift-G"),
                 idaapi.action_desc_t(ACTION_HX_GOTOCLIPFO, "Goto clipboard FO", hexrays_action_handler_t(ACTION_HX_GOTOCLIPFO), "Ctrl-Shift-G"),
                 idaapi.action_desc_t(ACTION_HX_COPYNAME, "Copy name", hexrays_action_handler_t(ACTION_HX_COPYNAME), "c"),
+                idaapi.action_desc_t(ACTION_HX_SETPREFIX, "Set prefix", hexrays_action_handler_t(ACTION_HX_SETPREFIX), "p"),
+                idaapi.action_desc_t(ACTION_HX_SETPARENTPREFIX, "Set parent prefix", hexrays_action_handler_t(ACTION_HX_SETPARENTPREFIX), "Shift-P"),
+                idaapi.action_desc_t(ACTION_HX_RENAMEFUNC, "Rename current function", hexrays_action_handler_t(ACTION_HX_RENAMEFUNC), "f"),
+                idaapi.action_desc_t(ACTION_HX_AUTO_FIX_FUNC, "Auto-fix current function", hexrays_action_handler_t(ACTION_HX_AUTO_FIX_FUNC), "a"),
             )
             for action in hx_actions:
                 idaapi.register_action(action)
