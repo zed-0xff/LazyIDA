@@ -16,6 +16,7 @@ try:
     import ida_kernwin
     import ida_pro
     import ida_typeinf
+    import ida_ua
 
     SUPPORTED_IDA = ida_pro.IDA_SDK_VERSION >= 740
 
@@ -483,8 +484,18 @@ class menu_action_handler_t(idaapi.action_handler_t):
             t0, t1, view = idaapi.twinpos_t(), idaapi.twinpos_t(), idaapi.get_current_viewer()
             if idaapi.read_selection(view, t0, t1):
                 start, end = t0.place(view).toea(), t1.place(view).toea()
-                idaapi.patch_bytes(start, b"\x90" * (end - start))
-                print("\n[+] Fill 0x%X - 0x%X (%u bytes) with NOPs" % (start, end, end - start))
+                size = end - start
+            else:
+                start = idc.get_screen_ea()
+                size = idc.get_item_size(start)
+                end = start + size
+
+            if start != idaapi.BADADDR:
+                ida_bytes.del_items(start, ida_bytes.DELIT_SIMPLE, size)
+                idaapi.patch_bytes(start, b"\x90" * size)
+                for i in range(size):
+                    ida_ua.create_insn(start + i)
+                print("\n[+] Fill 0x%X - 0x%X (%u bytes) with NOPs" % (start, end, size))
         elif self.action == ACTION_SCANVUL:
             print("\n[+] Finding Format String Vulnerability...")
             found = []
@@ -1214,7 +1225,7 @@ class LazyIDA_t(idaapi.plugin_t):
             idaapi.action_desc_t(ACTION_CONVERT[8], "Dump as python list (DWORD)", menu_action_handler_t(ACTION_CONVERT[8]), None, None, 201),
             idaapi.action_desc_t(ACTION_CONVERT[9], "Dump as python list (QWORD)", menu_action_handler_t(ACTION_CONVERT[9]), None, None, 201),
             idaapi.action_desc_t(ACTION_XORDATA, "Get xored data", menu_action_handler_t(ACTION_XORDATA), None, None, 9),
-            idaapi.action_desc_t(ACTION_FILLNOP, "Fill with NOPs", menu_action_handler_t(ACTION_FILLNOP), None, None, 9),
+            idaapi.action_desc_t(ACTION_FILLNOP, "Fill with NOPs", menu_action_handler_t(ACTION_FILLNOP), "z", None, 9),
             idaapi.action_desc_t(ACTION_SCANVUL, "Scan format string vulnerabilities", menu_action_handler_t(ACTION_SCANVUL), None, None, 160),
         )
         for action in menu_actions:
