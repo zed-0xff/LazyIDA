@@ -9,8 +9,10 @@ try:
     import idaapi
     import idautils
     import idc
+    import ida_bytes
     import ida_funcs
     import ida_hexrays
+    import ida_idp
     import ida_kernwin
     import ida_pro
     import ida_typeinf
@@ -19,9 +21,13 @@ try:
 
 if idaapi.is_idaq():
     if ida_pro.IDA_SDK_VERSION >= 920:
-        from PySide6.QtWidgets import QApplication
+        from PySide6.QtWidgets import QApplication, QComboBox
     else:
         from PyQt5.Qt import QApplication
+        from PyQt5.QtWidgets import QComboBox
+except Exception as e:
+    print(e)
+    SUPPORTED_IDA = False
 
 PLUGIN_VERSION = "1.1.1"
 
@@ -33,6 +39,7 @@ ACTION_GOTOCLIPEA = "lazyida:gotoclipea"
 ACTION_GOTOCLIPFO = "lazyida:gotoclipfo"
 ACTION_XORDATA = "lazyida:xordata"
 ACTION_FILLNOP = "lazyida:fillnop"
+ACTION_MAKESTR_16 = "lazyida:makestr16"
 
 ACTION_HX_REMOVERETTYPE = "lazyida:hx_removerettype"
 ACTION_HX_COPYEA = "lazyida:hx_copyea"
@@ -104,7 +111,21 @@ def get_func_this_type(ea):
     if type == None or type.is_unknown() or not type.is_correct():
         return
 
-    return type.dstr()
+    if not type.is_ptr():
+        return
+
+    pointed_type = type.get_pointed_object()
+    if not pointed_type.is_struct():
+        return
+
+    if not type.dstr().endswith('*'): # HWND
+        return
+
+    # Create a new tinfo_t object and copy the type to avoid GC issues
+    # The original type reference may become invalid when func_details goes out of scope
+    # Use copy() method to create a proper copy that won't be garbage collected
+    result_type = type.copy()
+    return result_type
 
 # new_type can either be string or tinfo_t
 def try_set_first_arg_type(ea, new_type):
@@ -212,7 +233,7 @@ def recursive_decompile(ea=None, depth=1, visited=None):
 
     # Get the name of the current function for display
     func_name = idc.get_func_name(ea)
-    print(f"[.] {hex(ea)}: #{func_name}")
+    # print(f"[.] {hex(ea)}: #{func_name}")
 
     # --- Process via Assembly ---
     func = idaapi.get_func(ea)
@@ -232,13 +253,14 @@ def recursive_decompile(ea=None, depth=1, visited=None):
     if ida_hexrays.init_hexrays_plugin():
         try:
             cfunc = ida_hexrays.decompile(ea)
-            for stmt in cfunc.get_pseudocode():
-                if hasattr(stmt, 'op') and stmt.op == ida_hexrays.cot_call:
-                    called_func = stmt.x.obj_ea
-                    if called_func != idaapi.BADADDR:
-                        target_func = idaapi.get_func(called_func)
-                        if target_func:
-                            recursive_decompile(target_func.start_ea, depth - 1, visited)
+            if cfunc:
+                for stmt in cfunc.get_pseudocode():
+                    if hasattr(stmt, 'op') and stmt.op == ida_hexrays.cot_call:
+                        called_func = stmt.x.obj_ea
+                        if called_func != idaapi.BADADDR:
+                            target_func = idaapi.get_func(called_func)
+                            if target_func:
+                                recursive_decompile(target_func.start_ea, depth - 1, visited)
         except ida_hexrays.DecompilationFailure:
             print(f"[!] {hex(ea)}: #{func_name} decompilation failed")
 
@@ -315,6 +337,17 @@ class hotkey_action_handler_t(idaapi.action_handler_t):
                 else:
                     print("Goto location 0x%X (FO)" % idaapi.get_fileregion_offset(loc))
                 idc.jumpto(loc)
+        elif self.action == ACTION_MAKESTR_16:
+            t0, t1, view = idaapi.twinpos_t(), idaapi.twinpos_t(), idaapi.get_current_viewer()
+            if idaapi.read_selection(view, t0, t1):
+                start, end = t0.place(view).toea(), t1.place(view).toea()
+                length = end - start
+            else:
+                start = idc.get_screen_ea()
+                length = 0
+            if start != idaapi.BADADDR:
+                if ida_bytes.create_strlit(start, length, idc.STRTYPE_C_16):
+                    print("Created 16-bit string at 0x%X" % start)
         return 1
 
     def update(self, ctx):
@@ -748,16 +781,233 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
     def auto_fix_func(self, vu):
         recursive_decompile(vu.cfunc.entry_ea, depth=1)
         cur_func_name = ida_funcs.get_func_name(vu.cfunc.entry_ea)
+        cur_func_changed = False
+        need_refresh = False
+        
         if '::' in cur_func_name:
             type_name = '::'.join(cur_func_name.split('::')[:-1]) + '*'
-            try_set_first_arg_type(vu.cfunc.entry_ea, type_name)
-            recursive_decompile(vu.cfunc.entry_ea, depth=1)
+            if try_set_first_arg_type(vu.cfunc.entry_ea, type_name):
+                cur_func_changed = True
+                need_refresh = True
+                recursive_decompile(vu.cfunc.entry_ea, depth=0)
+        else:
+            # Check if it's already namespaced via demangled name
+            demangled = idc.get_name(vu.cfunc.entry_ea, idc.GN_DEMANGLED)
+            if demangled and '::' in demangled:
+                # Already namespaced (e.g. mangled name), just try to set the type if possible
+                # Extract type name from demangled name if it looks like Class::Method
+                # But for mangled names, it's safer to just leave it as is or try to guess the type
+                pass
+            else:
+                # if first parameter is a pointer to structure, set the function prefix to the structure name
+                this_type = get_func_this_type(vu.cfunc)
+                if this_type:
+                    # Extract the type name from the tinfo_t (pointed object's name)
+                    pointed_obj = this_type.get_pointed_object()
+                    if pointed_obj.is_struct():
+                        type_name = pointed_obj.get_type_name()
+                        if type_name:
+                            new_func_name = type_name + "::" + cur_func_name
+                            if idaapi.set_name(vu.cfunc.entry_ea, new_func_name, idaapi.SN_FORCE | idaapi.SN_NOCHECK):
+                                cur_func_changed = True
+                                need_refresh = True
+                                recursive_decompile(vu.cfunc.entry_ea, depth=0)
+        
+        # After all operations, check if both prefix and this-type are known
+        cur_func_name = ida_funcs.get_func_name(vu.cfunc.entry_ea)
+        if '::' in cur_func_name:
+            # Get this-type
+            this_type = get_func_this_type(vu.cfunc)
+            if this_type:
+                # Convert tinfo_t to string representation (type name with *)
+                pointed_obj = this_type.get_pointed_object()
+                if pointed_obj.is_struct():
+                    type_name = pointed_obj.get_type_name()
+                    if type_name:
+                        this_type_str = type_name + "*"
+                        # Both prefix and this-type are known, enumerate called functions
+                        self._auto_fix_called_functions(vu.cfunc.entry_ea, cur_func_name, this_type_str)
+
+        if need_refresh:
             vu.refresh_view(True)
+
+    def _auto_fix_called_functions(self, caller_ea, caller_name, caller_this_type):
+        """Auto-fix called functions that have only one xref from the caller.
+        
+        Args:
+            caller_ea: EA of the calling function
+            caller_name: Name of the calling function (with prefix)
+            caller_this_type: This-type string of the calling function
+        """
+        try:
+            # Decompile to get all calls
+            cfunc = ida_hexrays.decompile(caller_ea)
+            if not cfunc:
+                return
+            
+            # Get caller's this variable (first argument) and its index
+            caller_this_var = None
+            caller_this_idx = None
+            caller_func_details = ida_typeinf.func_type_data_t()
+            if cfunc.type.get_func_details(caller_func_details) and len(caller_func_details) > 0:
+                # Get the first argument's name (should be "this")
+                caller_this_var_name = caller_func_details[0].name
+                # Find the lvar_t for "this" in the function and get its index
+                for idx, lvar in enumerate(cfunc.lvars):
+                    if lvar.name == caller_this_var_name or lvar.name == "this":
+                        caller_this_var = lvar
+                        caller_this_idx = idx
+                        break
+            
+            # Enumerate all called functions with their first arguments
+            # Map: called_ea -> set of first arguments passed
+            called_funcs_with_args = {}
+            
+            # Visitor to collect all function calls and their first arguments
+            class CallCollector(ida_hexrays.ctree_visitor_t):
+                def __init__(self, caller_this_idx):
+                    ida_hexrays.ctree_visitor_t.__init__(self, ida_hexrays.CV_FAST)
+                    self.calls = {}  # called_ea -> set of first args (variable indices)
+                    self.caller_this_idx = caller_this_idx
+                
+                def visit_expr(self, e):
+                    if e.op == ida_hexrays.cot_call:
+                        if hasattr(e, 'x') and e.x:
+                            # Get the called function EA
+                            if hasattr(e.x, 'obj_ea'):
+                                called_ea = e.x.obj_ea
+                                if called_ea != idaapi.BADADDR:
+                                    called_func = idaapi.get_func(called_ea)
+                                    if called_func:
+                                        called_ea = called_func.start_ea
+                                        
+                                        # Get the first argument being passed
+                                        first_arg = None
+                                        if hasattr(e, 'a') and e.a:
+                                            # e.a is the arguments list
+                                            if e.a.size() > 0:
+                                                first_arg_expr = e.a[0]
+                                                # Check if it's a variable reference
+                                                if first_arg_expr.op == ida_hexrays.cot_var:
+                                                    first_arg = first_arg_expr.v.idx
+                                        
+                                        if called_ea not in self.calls:
+                                            self.calls[called_ea] = set()
+                                        if first_arg is not None:
+                                            self.calls[called_ea].add(first_arg)
+                    return 0
+            
+            collector = CallCollector(caller_this_idx)
+            collector.apply_to_exprs(cfunc.body, None)
+            called_funcs_with_args = collector.calls
+            
+            # Process each called function
+            for called_ea, first_args_passed in called_funcs_with_args.items():
+                # Check if ALL xrefs to this function are from the current function
+                xrefs = list(idautils.CodeRefsTo(called_ea, False))
+                if len(xrefs) > 0:
+                    # Check if all xrefs are from the current function
+                    all_from_caller = True
+                    for xref_ea in xrefs:
+                        xref_func = idaapi.get_func(xref_ea)
+                        if not xref_func or xref_func.start_ea != caller_ea:
+                            all_from_caller = False
+                            break
+                    
+                    if all_from_caller:
+                        # Check if the first argument passed is the caller's this
+                        # We need to check if all calls pass the caller's this as first arg
+                        if caller_this_idx is not None:
+                            # Check if all first arguments passed match caller's this
+                            if len(first_args_passed) == 1 and caller_this_idx in first_args_passed:
+                                # All calls pass caller's this as first argument
+                                self._try_auto_fix_function(called_ea, caller_name, caller_this_type)
+        
+        except Exception as e:
+            print(f"[!] Error in _auto_fix_called_functions: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def _try_auto_fix_function(self, func_ea, caller_name, caller_this_type):
+        """Try to auto-fix a function by setting its prefix and this-type.
+        
+        Args:
+            func_ea: EA of the function to fix
+            caller_name: Name of the calling function (with prefix)
+            caller_this_type: This-type string of the calling function
+        """
+        try:
+            func_name = ida_funcs.get_func_name(func_ea)
+            changed = False
+            
+            # Decompile the function
+            cfunc = ida_hexrays.decompile(func_ea)
+            if not cfunc:
+                return
+            
+            # Extract prefix from caller
+            if '::' in caller_name:
+                prefix = '::'.join(caller_name.split('::')[:-1])
+            else:
+                return
+            
+            # Check if function already has prefix or is mangled
+            demangled = idc.get_name(func_ea, idc.GN_DEMANGLED)
+            if '::' not in func_name and not (demangled and '::' in demangled):
+                # Set function prefix
+                func_name_only = func_name.split('::')[-1] if '::' in func_name else func_name
+                new_func_name = prefix + "::" + func_name_only
+                if idaapi.set_name(func_ea, new_func_name, idaapi.SN_FORCE):
+                    changed = True
+                    func_name = new_func_name
+            
+            # Set this-type
+            if caller_this_type:
+                type_name = caller_this_type.rstrip('*') + '*' if not caller_this_type.endswith('*') else caller_this_type
+                if try_set_first_arg_type(func_ea, type_name):
+                    changed = True
+            
+            if changed:
+                recursive_decompile(func_ea, depth=1)
+                print(f"[+] Auto-fixed called function: {func_name}")
+        
+        except Exception as e:
+            print(f"[!] Error auto-fixing function at {func_ea:#x}: {e}")
 
 
 class UI_Hook(idaapi.UI_Hooks):
     def __init__(self):
         idaapi.UI_Hooks.__init__(self)
+
+    def current_widget_changed(self, widget, prev_widget):
+        """Auto-select the last part (after '::') in rename dialog when it contains '::'."""
+        try:
+            widget_title = ida_kernwin.get_widget_title(widget)
+            if widget_title != "Rename address":
+                return
+            
+            # Convert IDA widget to Qt widget
+            qt_widget = ida_kernwin.PluginForm.TWidgetToPyQtWidget(widget)
+            if not qt_widget:
+                return
+            
+            # Find QComboBox in the widget
+            for child in qt_widget.children():
+                if isinstance(child, QComboBox):
+                    current_text = child.currentText()
+                    if "::" not in current_text:
+                        continue
+                    parts = current_text.split("::")
+                    last_part = parts[-1]
+                    start_pos = current_text.find(last_part)
+                    end_pos = start_pos + len(last_part)
+                    # Set the text selection to the last part
+                    line_edit = child.lineEdit()
+                    if line_edit:
+                        line_edit.setSelection(start_pos, end_pos)
+        except Exception:
+            # Silently ignore errors (widget might not be ready yet)
+            pass
 
     def finish_populating_widget_popup(self, form, popup):
         form_type = idaapi.get_widget_type(form)
@@ -775,6 +1025,7 @@ class UI_Hook(idaapi.UI_Hooks):
             if idaapi.read_selection(view, t0, t1) or idc.get_item_size(idc.get_screen_ea()) > 1:
                 idaapi.attach_action_to_popup(form, popup, ACTION_XORDATA, None)
                 idaapi.attach_action_to_popup(form, popup, ACTION_FILLNOP, None)
+                idaapi.attach_action_to_popup(form, popup, ACTION_MAKESTR_16, None)
                 for action in ACTION_CONVERT:
                     idaapi.attach_action_to_popup(form, popup, action, "Dump/")
 
@@ -811,6 +1062,100 @@ class HexRays_Hook(object):
                         return 1
         return 0
 
+
+class IDB_Hook(idaapi.IDB_Hooks):
+    def renamed(self, ea, new_name, is_local_name, old_name):
+        """Called when a name is renamed in IDA.
+        
+        Args:
+            ea: Effective address of the renamed item
+            new_name: The new name
+            is_local_name: Whether it's a local name
+            old_name: The old name
+        """
+        # Check if this is a function rename
+        if not ida_funcs.get_func(ea):
+            return 0
+        
+        # Check if a "::" prefix was added (old_name didn't have it, new_name does)
+        if "::" not in old_name and "::" in new_name:
+            # Extract class name from prefix
+            prefix = "::".join(new_name.split("::")[:-1])
+            if prefix:
+                # Call try_set_first_arg_type with the class name
+                try_set_first_arg_type(ea, prefix + '*')
+        
+        return 0
+    
+    def ti_changed(self, ea, typeinf, fnames):
+        """Called when type information changes.
+        
+        Args:
+            ea: Effective address
+            typeinf: Type information
+            fnames: Field names
+        """
+        # Check if this is a function
+        func = ida_funcs.get_func(ea)
+        if not func:
+            return 0
+        
+        # Get current function name
+        func_name = ida_funcs.get_func_name(ea)
+
+        # ??
+        if not func_name:
+            return 0
+        
+        # Skip if function already has "::" prefix
+        if "::" in func_name:
+            return 0
+        
+        # Skip if the name is mangled (it already contains the class name)
+        # We check this by seeing if the demangled name contains '::'
+        demangled = idc.get_name(ea, idc.GN_DEMANGLED)
+        if demangled and "::" in demangled:
+            return 0
+        
+        # Get function type information by decompiling
+        cfunc = ida_hexrays.decompile(ea)
+        if not cfunc:
+            return 0
+        
+        # Get the current function type
+        func_tinfo = cfunc.type
+        if not func_tinfo.is_func():
+            return 0
+        
+        # Get function details
+        func_details = ida_typeinf.func_type_data_t()
+        if not func_tinfo.get_func_details(func_details):
+            return 0
+        
+        # Check if we have at least one argument
+        if len(func_details) == 0:
+            return 0
+        
+        # Check if first argument is a struct pointer
+        first_arg_type = func_details[0].type
+        if not first_arg_type.is_ptr():
+            return 0
+        
+        pointed_type = first_arg_type.get_pointed_object()
+        if not pointed_type.is_struct():
+            return 0
+        
+        # Get struct name
+        struct_name = pointed_type.get_type_name()
+        if not struct_name:
+            return 0
+        
+        # Add prefix to function name
+        new_func_name = struct_name + "::" + func_name
+        idaapi.set_name(ea, new_func_name, idaapi.SN_FORCE)
+        
+        return 0
+
 class LazyIDA_t(idaapi.plugin_t):
     flags = idaapi.PLUGIN_HIDE
     comment = "LazyIDA"
@@ -818,10 +1163,19 @@ class LazyIDA_t(idaapi.plugin_t):
     wanted_name = "LazyIDA"
     wanted_hotkey = ""
 
+    def __init__(self):
+        idaapi.plugin_t.__init__(self)
+        self.original_msg = None
+        self.original_stdout_write = None
+        self.original_idaapi_msg = None
+
     def init(self):
         self.hexrays_inited = False
         self.registered_actions = []
         self.registered_hx_actions = []
+        
+        # Filter out "restored pseudocode from idb" messages
+        self._install_message_filter()
 
         global ARCH
         global BITS
@@ -873,6 +1227,7 @@ class LazyIDA_t(idaapi.plugin_t):
             idaapi.action_desc_t(ACTION_COPYFO, "Copy FO", hotkey_action_handler_t(ACTION_COPYFO), "Shift-W", "Copy current FO", 0),
             idaapi.action_desc_t(ACTION_GOTOCLIPEA, "Goto clipboard EA", hotkey_action_handler_t(ACTION_GOTOCLIPEA), "Shift-G"),
             idaapi.action_desc_t(ACTION_GOTOCLIPFO, "Goto clipboard FO", hotkey_action_handler_t(ACTION_GOTOCLIPFO), "Ctrl-Shift-G"),
+            idaapi.action_desc_t(ACTION_MAKESTR_16, "Make string (16-bit)", hotkey_action_handler_t(ACTION_MAKESTR_16), "Shift-A"),
         )
         for action in hotkey_actions:
             idaapi.register_action(action)
@@ -881,6 +1236,10 @@ class LazyIDA_t(idaapi.plugin_t):
         # Add ui hook
         self.ui_hook = UI_Hook()
         self.ui_hook.hook()
+
+        # Add IDB hook for function rename detection
+        self.idb_hook = IDB_Hook()
+        self.idb_hook.hook()
 
         # Add hexrays ui callback
         if idaapi.init_hexrays_plugin():
@@ -917,9 +1276,100 @@ class LazyIDA_t(idaapi.plugin_t):
     def run(self, arg):
         pass
 
+    def _install_message_filter(self):
+        """Install a message filter to hide 'restored pseudocode from idb' messages."""
+        try:
+            import ida_kernwin
+            # Store original msg function
+            self.original_msg = ida_kernwin.msg
+            
+            def filtered_msg(text):
+                """Filter out unwanted Hex-Rays messages."""
+                if not text:
+                    return
+                text_lower = text.lower()
+                # Filter messages with address prefix like "665690: restored microcode from idb"
+                # Also handle messages that might have different formatting
+                if ("restored pseudocode from idb" in text_lower or 
+                    "restored microcode from idb" in text_lower or
+                    ": restored pseudocode from idb" in text_lower or
+                    ": restored microcode from idb" in text_lower):
+                    return  # Don't display this message
+                self.original_msg(text)
+            
+            # Replace msg with filtered version
+            ida_kernwin.msg = filtered_msg
+            
+            # Also try to hook sys.stdout if possible (some messages might go through there)
+            import sys
+            if hasattr(sys, 'stdout') and sys.stdout:
+                self.original_stdout_write = sys.stdout.write
+                
+                def filtered_stdout_write(s):
+                    """Filter stdout messages."""
+                    if s:
+                        s_lower = s.lower()
+                        # Filter messages with address prefix like "665690: restored microcode from idb"
+                        # Also handle messages that might have different formatting
+                        if ("restored pseudocode from idb" in s_lower or 
+                            "restored microcode from idb" in s_lower or
+                            ": restored pseudocode from idb" in s_lower or
+                            ": restored microcode from idb" in s_lower):
+                            return len(s)  # Return length to avoid errors, but don't write
+                    return self.original_stdout_write(s)
+                
+                sys.stdout.write = filtered_stdout_write
+            
+            # Also try to hook idaapi.msg if it exists (some IDA versions use this)
+            if hasattr(idaapi, 'msg'):
+                self.original_idaapi_msg = idaapi.msg
+                
+                def filtered_idaapi_msg(text):
+                    """Filter idaapi.msg messages."""
+                    if not text:
+                        return
+                    text_lower = text.lower()
+                    # Also handle messages that might have different formatting
+                    if ("restored pseudocode from idb" in text_lower or 
+                        "restored microcode from idb" in text_lower or
+                        ": restored pseudocode from idb" in text_lower or
+                        ": restored microcode from idb" in text_lower):
+                        return
+                    self.original_idaapi_msg(text)
+                
+                idaapi.msg = filtered_idaapi_msg
+        except Exception as e:
+            print(f"[!] Failed to install message filter: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def _uninstall_message_filter(self):
+        """Restore original msg function."""
+        try:
+            import ida_kernwin
+            if self.original_msg:
+                ida_kernwin.msg = self.original_msg
+            
+            # Restore stdout if we hooked it
+            import sys
+            if hasattr(self, 'original_stdout_write') and sys.stdout and self.original_stdout_write:
+                sys.stdout.write = self.original_stdout_write
+            
+            # Restore idaapi.msg if we hooked it
+            if hasattr(self, 'original_idaapi_msg') and self.original_idaapi_msg:
+                idaapi.msg = self.original_idaapi_msg
+        except Exception as e:
+            print(f"[!] Failed to uninstall message filter: {e}")
+
     def term(self):
         if hasattr(self, "ui_hook"):
             self.ui_hook.unhook()
+        
+        if hasattr(self, "idb_hook"):
+            self.idb_hook.unhook()
+
+        # Restore original message function
+        self._uninstall_message_filter()
 
         # Unregister actions
         for action in self.registered_actions:

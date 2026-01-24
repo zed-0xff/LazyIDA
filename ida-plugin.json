@@ -2,22 +2,10 @@
   "IDAMetadataDescriptorVersion": 1,
   "plugin": {
     "name": "LazyIDA",
-    "version": "1.1.0",
     "entryPoint": "LazyIDA.py",
     "description": "Make your IDA Lazy!",
     "idaVersions": ">=7.4",
-    "platforms": ["windows-x86_64", "linux-x86_64", "macos-x86_64", "macos-aarch64"],
-    "license": "MIT",
-    "categories": ["api-scripting-and-automation"],
-    "keywords": ["automation", "clipboard", "shortcuts", "vtable", "format-string"],
-    "urls": {
-      "repository": "https://github.com/L4ys/LazyIDA"
-    },
-    "authors": [
-      {
-        "name": "Lays",
-        "email": "l4ys.tw@gmail.com"
-      }
-    ]
+    "description" : "Make your IDA Lazy!",
+    "version": "1.2.0"
   }
 }
