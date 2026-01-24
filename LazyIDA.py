@@ -17,6 +17,7 @@ try:
     import ida_pro
     import ida_typeinf
     import ida_ua
+    import ida_auto
 
     SUPPORTED_IDA = ida_pro.IDA_SDK_VERSION >= 740
 
@@ -1084,6 +1085,10 @@ class IDB_Hook(idaapi.IDB_Hooks):
             is_local_name: Whether it's a local name
             old_name: The old name
         """
+        # Skip if initial autoanalysis is still running
+        if not ida_auto.auto_is_ok():
+            return 0
+
         # Check if this is a function rename
         if not ida_funcs.get_func(ea):
             return 0
@@ -1106,6 +1111,10 @@ class IDB_Hook(idaapi.IDB_Hooks):
             typeinf: Type information
             fnames: Field names
         """
+        # Skip if initial autoanalysis is still running
+        if not ida_auto.auto_is_ok():
+            return 0
+
         # Check if this is a function
         func = ida_funcs.get_func(ea)
         if not func:
