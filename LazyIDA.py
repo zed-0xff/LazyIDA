@@ -42,6 +42,7 @@ ACTION_GOTOCLIPFO = "lazyida:gotoclipfo"
 ACTION_XORDATA = "lazyida:xordata"
 ACTION_FILLNOP = "lazyida:fillnop"
 ACTION_MAKESTR_16 = "lazyida:makestr16"
+ACTION_DELETE_FUNC_OR_CHUNK = "lazyida:deletefuncorchunk"
 
 ACTION_HX_REMOVERETTYPE = "lazyida:hx_removerettype"
 ACTION_HX_COPYEA = "lazyida:hx_copyea"
@@ -350,6 +351,21 @@ class hotkey_action_handler_t(idaapi.action_handler_t):
             if start != idaapi.BADADDR:
                 if ida_bytes.create_strlit(start, length, idc.STRTYPE_C_16):
                     print("Created 16-bit string at 0x%X" % start)
+        elif self.action == ACTION_DELETE_FUNC_OR_CHUNK:
+            ea = idc.get_screen_ea()
+            if ea != idaapi.BADADDR:
+                owner = ida_funcs.get_func(ea)
+                if owner:
+                    chunk = ida_funcs.get_fchunk(ea)
+                    if chunk:
+                        if chunk.start_ea != owner.start_ea:
+                            # It's a tail chunk
+                            if ida_funcs.remove_func_tail(owner, chunk.start_ea):
+                                print("Removed function tail chunk at 0x%X" % chunk.start_ea)
+                        else:
+                            # It's the main chunk (the function itself)
+                            if ida_funcs.del_func(owner.start_ea):
+                                print("Deleted function at 0x%X" % owner.start_ea)
         return 1
 
     def update(self, ctx):
@@ -768,6 +784,8 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
         a = replace_nonprintables_with_space(vu.item.e.print1(None)).split(' ')
         for word in a:
             if hlword in word:
+                word = word.split("\n")[0]
+                word = word.split('(')[0]
                 new_name = word.strip("().!:\"'").replace(".", "::")
 
         if not new_name:
@@ -1248,6 +1266,7 @@ class LazyIDA_t(idaapi.plugin_t):
             idaapi.action_desc_t(ACTION_GOTOCLIPEA, "Goto clipboard EA", hotkey_action_handler_t(ACTION_GOTOCLIPEA), "Shift-G"),
             idaapi.action_desc_t(ACTION_GOTOCLIPFO, "Goto clipboard FO", hotkey_action_handler_t(ACTION_GOTOCLIPFO), "Ctrl-Shift-G"),
             idaapi.action_desc_t(ACTION_MAKESTR_16, "Make string (16-bit)", hotkey_action_handler_t(ACTION_MAKESTR_16), "Shift-A"),
+            idaapi.action_desc_t(ACTION_DELETE_FUNC_OR_CHUNK, "Delete function or chunk", hotkey_action_handler_t(ACTION_DELETE_FUNC_OR_CHUNK), "Shift-D"),
         )
         for action in hotkey_actions:
             idaapi.register_action(action)
