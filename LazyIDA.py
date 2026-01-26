@@ -110,6 +110,9 @@ def get_func_this_type(ea):
         print("Failed to get function details.")
         return
 
+    if len(func_details) == 0:
+        return # no-arg function
+
     type = func_details[0].type
     if type == None or type.is_unknown() or not type.is_correct():
         return
@@ -830,6 +833,15 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
                 pass
             else:
                 # if first parameter is a pointer to structure, set the function prefix to the structure name
+                # Check calling convention - only rename if thiscall or fastcall
+                func_tinfo = vu.cfunc.type
+                if func_tinfo.is_func():
+                    func_details = ida_typeinf.func_type_data_t()
+                    if func_tinfo.get_func_details(func_details):
+                        cc = func_details.get_explicit_cc()
+                        if cc != ida_typeinf.CM_CC_THISCALL and cc != ida_typeinf.CM_CC_FASTCALL:
+                            return
+                
                 this_type = get_func_this_type(vu.cfunc)
                 if this_type:
                     # Extract the type name from the tinfo_t (pointed object's name)
@@ -975,6 +987,15 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
             if not cfunc:
                 return
             
+            # Check calling convention - only rename if thiscall or fastcall
+            func_tinfo = cfunc.type
+            if func_tinfo.is_func():
+                func_details = ida_typeinf.func_type_data_t()
+                if func_tinfo.get_func_details(func_details):
+                    cc = func_details.get_explicit_cc()
+                    if cc != ida_typeinf.CM_CC_THISCALL and cc != ida_typeinf.CM_CC_FASTCALL:
+                        return
+            
             # Extract prefix from caller
             if '::' in caller_name:
                 prefix = '::'.join(caller_name.split('::')[:-1])
@@ -1093,7 +1114,10 @@ class HexRays_Hook(object):
         return 0
 
 
-class IDB_Hook(idaapi.IDB_Hooks):
+class IDB_Hook(ida_idp.IDB_Hooks):
+    def __init__(self):
+        ida_idp.IDB_Hooks.__init__(self)
+    
     def renamed(self, ea, new_name, is_local_name, old_name):
         """Called when a name is renamed in IDA.
         
@@ -1170,6 +1194,11 @@ class IDB_Hook(idaapi.IDB_Hooks):
         if not func_tinfo.get_func_details(func_details):
             return 0
         
+        # Check calling convention - only rename if thiscall or fastcall
+        cc = func_details.get_explicit_cc()
+        if cc != ida_typeinf.CM_CC_THISCALL and cc != ida_typeinf.CM_CC_FASTCALL:
+            return 0
+        
         # Check if we have at least one argument
         if len(func_details) == 0:
             return 0
@@ -1191,6 +1220,60 @@ class IDB_Hook(idaapi.IDB_Hooks):
         # Add prefix to function name
         new_func_name = struct_name + "::" + func_name
         idaapi.set_name(ea, new_func_name, idaapi.SN_FORCE)
+        
+        return 0
+    
+    def lt_udm_changed(self, udt_name, tid, old, new):
+        """Called when a UDT (struct) member type is changed.
+        
+        Args:
+            udt_name: Name of the UDT/struct
+            tid: Type ID
+            old: Old udm_t (user defined member)
+            new: New udm_t (user defined member)
+        """
+        try:
+            # Get member name from the new udm
+            member_name = new.name
+            
+            # Check if member name is field_XXX
+            if not member_name or not member_name.startswith("field_"):
+                return 0
+            
+            # Get the member type from the new udm
+            member_type = new.type
+            if not member_type:
+                return 0
+            
+            type_name = member_type.get_type_name()
+            
+            if type_name:
+                # Get the struct tinfo to rename the member
+                struct_tif = ida_typeinf.tinfo_t(name=udt_name)
+                if not struct_tif.is_udt():
+                    return 0
+                
+                # Find the member index by offset
+                member_offset = new.offset
+                member_idx, udm = struct_tif.get_udm_by_offset(member_offset)
+                if member_idx == -1:
+                    return 0
+                
+                # Check if type is std::string or std::wstring
+                if "std::string" in type_name and "wstring" not in type_name:
+                    # Rename field_XXX to str_XXX
+                    suffix = member_name[6:]  # Remove "field_" prefix
+                    new_name = "str_" + suffix
+                    struct_tif.rename_udm(member_idx, new_name)
+                    return 0
+                elif "std::wstring" in type_name:
+                    # Rename field_XXX to wstr_XXX
+                    suffix = member_name[6:]  # Remove "field_" prefix
+                    new_name = "wstr_" + suffix
+                    struct_tif.rename_udm(member_idx, new_name)
+                    return 0
+        except Exception:
+            pass
         
         return 0
 
