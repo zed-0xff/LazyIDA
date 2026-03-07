@@ -851,7 +851,7 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
             
             # Check if it matches vftable assignment pattern
             import re
-            match = re.search(r'=\s*&((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*)::`vftable\'', pseudocode)
+            match = re.search(r'=\s*&((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*)::`?vftable\'?', pseudocode)
             if match:
                 class_name = match.group(1)
                 return True, class_name + "::ctor"
