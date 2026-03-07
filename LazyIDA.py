@@ -172,14 +172,31 @@ def try_set_first_arg_type(ea, new_type):
         new_arg_type = ida_typeinf.tinfo_t()
         til = ida_typeinf.get_idati()
         type_decl = f"{new_type};"
-        parsed = ida_typeinf.idc_parse_decl(til, type_decl, 1)
-        if parsed is None:
-            print(f"[?] Failed to parse type: {new_type}")
-            return
+        parsed = ida_typeinf.idc_parse_decl(til, type_decl, idc.PT_SIL) # PT_SIL = silent
+        if parsed:
+            if not new_arg_type.deserialize(til, parsed[1], None, None):
+                print(f"Failed to deserialize type: {new_type}")
+                return
+        else:
+            if new_type.endswith('*'):
+                # ends with '*', but idc_parse_decl() failed, so it maybe a smth like "CUtlMemory<S80> *"
+                struct_name = new_type[:-1].strip()
+                sid = idc.get_struc_id(struct_name)
+                if sid == idaapi.BADADDR:
+                    print(f"[?] Failed to find struct: {struct_name}")
+                    return
+                struct_type = ida_typeinf.tinfo_t()
+                if not struct_type.get_type_by_tid(sid):
+                    print(f"[?] Failed to parse struct type: {struct_name}")
+                    return
+                if not new_arg_type.create_ptr(struct_type):
+                    print(f"[?] Failed to create pointer type for struct: {struct_name}")
+                    return
+                # now new_arg_type should be struct_name* as expected
+            else:
+                print(f"[?] Failed to parse type: {new_type}")
+                return
 
-        if not new_arg_type.deserialize(til, parsed[1], None, None):
-            print(f"Failed to deserialize type: {new_type}")
-            return
     elif isinstance(new_type, ida_typeinf.tinfo_t):
         new_arg_type = new_type
 
@@ -811,6 +828,38 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
             idaapi.set_name(vu.cfunc.entry_ea, new_name, idaapi.SN_FORCE)
             vu.refresh_view(True)
 
+    def _try_detect_constructor(self, vu, func_name):
+        """Try to detect if a function is a constructor by checking if first statement assigns vftable.
+        
+        Args:
+            vu: vdui_t object
+            func_name: Current function name
+            
+        Returns:
+            tuple: (success: bool, new_name: str or None)
+        """
+        if not func_name.startswith("sub_"):
+            return False, None
+        
+        try:
+            # Decompile function and convert to string
+            cfunc = ida_hexrays.decompile(vu.cfunc.entry_ea)
+            if not cfunc:
+                return False, None
+            
+            pseudocode = str(cfunc)
+            
+            # Check if it matches vftable assignment pattern
+            import re
+            match = re.search(r'=\s*&((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*)::`vftable\'', pseudocode)
+            if match:
+                class_name = match.group(1)
+                return True, class_name + "::ctor"
+        except Exception:
+            pass
+        
+        return False, None
+
     def auto_fix_func(self, vu):
         recursive_decompile(vu.cfunc.entry_ea, depth=1)
         cur_func_name = ida_funcs.get_func_name(vu.cfunc.entry_ea)
@@ -841,6 +890,15 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
                         cc = func_details.get_explicit_cc()
                         if cc != ida_typeinf.CM_CC_THISCALL and cc != ida_typeinf.CM_CC_FASTCALL:
                             return
+                
+                # Try to detect constructor by checking vftable assignment
+                success, new_func_name = self._try_detect_constructor(vu, cur_func_name)
+                if success and new_func_name:
+                    if idaapi.set_name(vu.cfunc.entry_ea, new_func_name, idaapi.SN_FORCE | idaapi.SN_NOCHECK):
+                        cur_func_changed = True
+                        need_refresh = True
+                        recursive_decompile(vu.cfunc.entry_ea, depth=0)
+                        return
                 
                 this_type = get_func_this_type(vu.cfunc)
                 if this_type:
