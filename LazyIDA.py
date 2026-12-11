@@ -54,6 +54,46 @@ ACTION_HX_SETPREFIX = "lazyida:hx_setprefix"
 ACTION_HX_SETPARENTPREFIX = "lazyida:hx_setparentprefix"
 ACTION_HX_RENAMEFUNC= "lazyida:hx_renamefunc"
 ACTION_HX_AUTO_FIX_FUNC = "lazyida:hx_auto_fix_func"
+ACTION_TOGGLE_NO_AUTOPREFIX = "lazyida:toggle_no_autoprefix"
+
+# Per-database flag (stored in the IDB via a netnode): when set, functions are
+# NOT automatically renamed to "<FirstArgStruct>::<name>".
+FLAG_NETNODE = "$ lazyida"
+FLAG_NO_AUTOPREFIX_TAG = 0x4E50  # arbitrary altval index
+
+
+def is_autoprefix_disabled():
+    try:
+        import ida_netnode
+        node = ida_netnode.netnode(FLAG_NETNODE, 0, False)
+        return bool(node != ida_netnode.BADNODE and node.altval(FLAG_NO_AUTOPREFIX_TAG))
+    except Exception:
+        return False
+
+
+def set_autoprefix_disabled(value):
+    import ida_netnode
+    node = ida_netnode.netnode(FLAG_NETNODE, 0, True)
+    if value:
+        node.altset(FLAG_NO_AUTOPREFIX_TAG, 1)
+    else:
+        node.altdel(FLAG_NO_AUTOPREFIX_TAG)
+
+_toggle_attached = False
+
+
+def attach_toggle_menu():
+    """Attach the toggle to a menu; retried from ready_to_run since the menus may not exist at plugin init."""
+    global _toggle_attached
+    if _toggle_attached:
+        return True
+    for menu_path in ("Extensions/", "Edit/Plugins/"):
+        if idaapi.attach_action_to_menu(menu_path, ACTION_TOGGLE_NO_AUTOPREFIX, idaapi.SETMENU_APP):
+            print("[LazyIDA] toggle menu item attached to %s" % menu_path)
+            _toggle_attached = True
+            break
+    return _toggle_attached
+
 
 u16 = lambda x: unpack("<H", x)[0]
 u32 = lambda x: unpack("<I", x)[0]
@@ -416,6 +456,12 @@ class menu_action_handler_t(idaapi.action_handler_t):
         self.action = action
 
     def activate(self, ctx):
+        if self.action == ACTION_TOGGLE_NO_AUTOPREFIX:
+            new_val = not is_autoprefix_disabled()
+            set_autoprefix_disabled(new_val)
+            print("[LazyIDA] Auto class-prefix for functions is now %s for this database"
+                  % ("DISABLED" if new_val else "ENABLED"))
+            return 1
         if self.action in ACTION_CONVERT:
             # convert (dump as)
             t0, t1, view = idaapi.twinpos_t(), idaapi.twinpos_t(), idaapi.get_current_viewer()
@@ -799,6 +845,8 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
             return
 
         hlword = hl[0]
+        if hlword.startswith(">"): # "->MarkDownloadedItemAsUnused" - captures extra ">"
+            hlword = hlword[1:]
 
         new_name = None
         a = replace_nonprintables_with_space(vu.item.e.print1(None)).split(' ')
@@ -906,7 +954,7 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
                     pointed_obj = this_type.get_pointed_object()
                     if pointed_obj.is_struct():
                         type_name = pointed_obj.get_type_name()
-                        if type_name:
+                        if type_name and not is_autoprefix_disabled():
                             new_func_name = type_name + "::" + cur_func_name
                             if idaapi.set_name(vu.cfunc.entry_ea, new_func_name, idaapi.SN_FORCE | idaapi.SN_NOCHECK):
                                 cur_func_changed = True
@@ -1062,7 +1110,7 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
             
             # Check if function already has prefix or is mangled
             demangled = idc.get_name(func_ea, idc.GN_DEMANGLED)
-            if '::' not in func_name and not (demangled and '::' in demangled):
+            if '::' not in func_name and not (demangled and '::' in demangled) and not is_autoprefix_disabled():
                 # Set function prefix
                 func_name_only = func_name.split('::')[-1] if '::' in func_name else func_name
                 new_func_name = prefix + "::" + func_name_only
@@ -1087,6 +1135,10 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
 class UI_Hook(idaapi.UI_Hooks):
     def __init__(self):
         idaapi.UI_Hooks.__init__(self)
+
+    def ready_to_run(self):
+        if not attach_toggle_menu():
+            print("[LazyIDA] could not attach toggle to a menu; use Ctrl+3 (action list) -> %s" % ACTION_TOGGLE_NO_AUTOPREFIX)
 
     def current_widget_changed(self, widget, prev_widget):
         """Auto-select the last part (after '::') in rename dialog when it contains '::'."""
@@ -1275,6 +1327,10 @@ class IDB_Hook(ida_idp.IDB_Hooks):
         if not struct_name:
             return 0
         
+        # Per-database flag: do not auto-add class prefix
+        if is_autoprefix_disabled():
+            return 0
+
         # Add prefix to function name
         new_func_name = struct_name + "::" + func_name
         idaapi.set_name(ea, new_func_name, idaapi.SN_FORCE)
@@ -1399,6 +1455,15 @@ class LazyIDA_t(idaapi.plugin_t):
         for action in menu_actions:
             idaapi.register_action(action)
             self.registered_actions.append(action.name)
+
+        # Per-database toggle: Edit > Plugins > LazyIDA: toggle auto class-prefix
+        toggle = idaapi.action_desc_t(ACTION_TOGGLE_NO_AUTOPREFIX,
+                                      "LazyIDA: toggle auto class-prefix (per-IDB)",
+                                      menu_action_handler_t(ACTION_TOGGLE_NO_AUTOPREFIX),
+                                      None, "Enable/disable adding Class:: prefix from first argument", 0)
+        idaapi.register_action(toggle)
+        self.registered_actions.append(ACTION_TOGGLE_NO_AUTOPREFIX)
+        attach_toggle_menu()
 
         # Register hotkey actions
         hotkey_actions = (
