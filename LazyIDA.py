@@ -21,12 +21,12 @@ try:
 
     SUPPORTED_IDA = ida_pro.IDA_SDK_VERSION >= 740
 
-if idaapi.is_idaq():
-    if ida_pro.IDA_SDK_VERSION >= 920:
-        from PySide6.QtWidgets import QApplication, QComboBox
-    else:
-        from PyQt5.Qt import QApplication
-        from PyQt5.QtWidgets import QComboBox
+    if idaapi.is_idaq():
+        if ida_pro.IDA_SDK_VERSION >= 920:
+            from PySide6.QtWidgets import QApplication, QComboBox
+        else:
+            from PyQt5.Qt import QApplication
+            from PyQt5.QtWidgets import QComboBox
 except Exception as e:
     print(e)
     SUPPORTED_IDA = False
@@ -54,6 +54,7 @@ ACTION_HX_SETPREFIX = "lazyida:hx_setprefix"
 ACTION_HX_SETPARENTPREFIX = "lazyida:hx_setparentprefix"
 ACTION_HX_RENAMEFUNC= "lazyida:hx_renamefunc"
 ACTION_HX_AUTO_FIX_FUNC = "lazyida:hx_auto_fix_func"
+ACTION_HX_ANNOTATE_CALLS = "lazyida:hx_annotate_calls"
 ACTION_TOGGLE_NO_AUTOPREFIX = "lazyida:toggle_no_autoprefix"
 
 # Per-database flag (stored in the IDB via a netnode): when set, functions are
@@ -674,6 +675,75 @@ class menu_action_handler_t(idaapi.action_handler_t):
         print("0x%X: Possible Vulnerability: %s, format = %s" % (addr, name, opnd))
         return ["0x%X" % addr, name, opnd]
 
+def get_callee_ea_at_item(vu):
+    """Return the function EA denoted by the item under the cursor in pseudocode, or BADADDR."""
+    item = vu.item
+    if item.citype == idaapi.VDI_FUNC:
+        return vu.cfunc.entry_ea
+    if item.citype == idaapi.VDI_EXPR and item.e.is_expr():
+        e = item.e
+        if e.op == ida_hexrays.cot_call:
+            e = e.x
+        while e.op in (ida_hexrays.cot_cast, ida_hexrays.cot_ref):
+            e = e.x
+        if e.op == ida_hexrays.cot_obj and e.obj_ea != idaapi.BADADDR:
+            f = idaapi.get_func(e.obj_ea)
+            if f:
+                return f.start_ea
+            if idc.is_code(idc.get_full_flags(e.obj_ea)):
+                return e.obj_ea
+    return idaapi.BADADDR
+
+
+class _CallArgsCollector(ida_hexrays.ctree_visitor_t):
+    def __init__(self, callee_ea):
+        ida_hexrays.ctree_visitor_t.__init__(self, ida_hexrays.CV_FAST)
+        self.callee_ea = callee_ea
+        self.found = {}  # call insn ea -> "(a, b, c)"
+
+    def visit_expr(self, e):
+        if e.op == ida_hexrays.cot_call:
+            fn = e.x
+            while fn.op in (ida_hexrays.cot_cast, ida_hexrays.cot_ref):
+                fn = fn.x
+            if fn.op == ida_hexrays.cot_obj and fn.obj_ea == self.callee_ea and e.ea != idaapi.BADADDR:
+                args = []
+                for a in e.a:
+                    args.append(idaapi.tag_remove(a.print1(None)).strip())
+                self.found.setdefault(e.ea, "(%s)" % ", ".join(args))
+        return 0
+
+
+def annotate_all_calls(callee_ea):
+    """Add non-repeatable disassembly comments with call arguments at every call site of callee_ea."""
+    callers = set()
+    for xref in idautils.CodeRefsTo(callee_ea, False):
+        f = idaapi.get_func(xref)
+        if f:
+            callers.add(f.start_ea)
+
+    count = 0
+    for caller_ea in sorted(callers):
+        try:
+            cfunc = ida_hexrays.decompile(caller_ea)
+        except ida_hexrays.DecompilationFailure:
+            cfunc = None
+        if not cfunc:
+            print("[LazyIDA] failed to decompile 0x%X, skipped" % caller_ea)
+            continue
+        collector = _CallArgsCollector(callee_ea)
+        collector.apply_to_exprs(cfunc.body, None)
+        for ea, text in collector.found.items():
+            old = idc.get_cmt(ea, False)
+            if old == text:
+                continue
+            if old and not old.startswith("("):
+                text = old + " " + text  # keep user's own comment
+            idc.set_cmt(ea, text, False)
+            count += 1
+    print("[LazyIDA] annotated %d call site(s) of %s" % (count, idc.get_name(callee_ea)))
+
+
 class hexrays_action_handler_t(idaapi.action_handler_t):
     """
     Action handler for hexrays actions
@@ -736,6 +806,11 @@ class hexrays_action_handler_t(idaapi.action_handler_t):
         elif self.action == ACTION_HX_AUTO_FIX_FUNC:
             vdui = idaapi.get_widget_vdui(ctx.widget)
             self.auto_fix_func(vdui)
+        elif self.action == ACTION_HX_ANNOTATE_CALLS:
+            vdui = idaapi.get_widget_vdui(ctx.widget)
+            callee = get_callee_ea_at_item(vdui)
+            if callee != idaapi.BADADDR:
+                annotate_all_calls(callee)
         else:
             return 0
 
@@ -1202,6 +1277,8 @@ class HexRays_Hook(object):
             form, phandle, vu = args
             if vu.item.citype == idaapi.VDI_FUNC or (vu.item.citype == idaapi.VDI_EXPR and vu.item.e.is_expr() and vu.item.e.type.is_funcptr()):
                 idaapi.attach_action_to_popup(form, phandle, ACTION_HX_REMOVERETTYPE, None)
+            if get_callee_ea_at_item(vu) != idaapi.BADADDR:
+                idaapi.attach_action_to_popup(form, phandle, ACTION_HX_ANNOTATE_CALLS, None)
         elif event == idaapi.hxe_double_click:
             vu, shift_state = args
             # auto jump to target if clicked item is xxx->func();
@@ -1507,6 +1584,7 @@ class LazyIDA_t(idaapi.plugin_t):
                 idaapi.action_desc_t(ACTION_HX_SETPARENTPREFIX, "Set parent prefix", hexrays_action_handler_t(ACTION_HX_SETPARENTPREFIX), "Shift-P"),
                 idaapi.action_desc_t(ACTION_HX_RENAMEFUNC, "Rename current function", hexrays_action_handler_t(ACTION_HX_RENAMEFUNC), "f"),
                 idaapi.action_desc_t(ACTION_HX_AUTO_FIX_FUNC, "Auto-fix current function", hexrays_action_handler_t(ACTION_HX_AUTO_FIX_FUNC), "a"),
+                idaapi.action_desc_t(ACTION_HX_ANNOTATE_CALLS, "Annotate all calls", hexrays_action_handler_t(ACTION_HX_ANNOTATE_CALLS)),
             )
             for action in hx_actions:
                 idaapi.register_action(action)
