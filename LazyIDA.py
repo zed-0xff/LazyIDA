@@ -1271,9 +1271,79 @@ class UI_Hook(idaapi.UI_Hooks):
             idaapi.attach_action_to_popup(form, popup, ACTION_SCANVUL, None)
 
 
+# ---- lvar prefix from struct comment: "/// prefix: str" -------------------
+_LVAR_PREFIX_RE = re.compile(r"^\s*(?:///)?\s*prefix\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*$", re.M)
+_LVAR_DEFAULT_RE = re.compile(r"^v(\d+)$")
+_lvar_prefix_cache = {}  # type name -> prefix or None
+
+
+def _clear_lvar_prefix_cache():
+    _lvar_prefix_cache.clear()
+
+
+def _type_prefix(tif):
+    """Return the lvar prefix declared in the comment of the (stripped) struct type, or None."""
+    t = tif
+    for _ in range(4):  # strip pointers/arrays/refs/typedefs
+        if t.is_ptr_or_array():
+            t = t.get_pointed_object() if t.is_ptr() else t.get_array_element()
+        elif t.is_typeref():
+            t = t.get_final_type() if hasattr(t, "get_final_type") else t
+            break
+        else:
+            break
+    if not (t.is_struct() or t.is_union()):
+        return None
+    name = t.get_type_name() or tif.get_type_name()
+    if not name:
+        return None
+    if name in _lvar_prefix_cache:
+        return _lvar_prefix_cache[name]
+    prefix = None
+    try:
+        cmt = t.get_type_cmt()
+        if isinstance(cmt, tuple):
+            cmt = cmt[-1]
+        if cmt:
+            m = _LVAR_PREFIX_RE.search(cmt)
+            if m:
+                prefix = m.group(1)
+    except Exception:
+        pass
+    _lvar_prefix_cache[name] = prefix
+    return prefix
+
+
+def rename_default_lvars(cfunc):
+    """Rename auto-named vNNN lvars to <prefix>NNN (in memory only, so they stay 'auto-generated')."""
+    try:
+        lvars = cfunc.get_lvars()
+        used = set(lv.name for lv in lvars)
+        for lv in lvars:
+            if lv.has_user_name:
+                continue
+            m = _LVAR_DEFAULT_RE.match(lv.name)
+            if not m:
+                continue
+            prefix = _type_prefix(lv.type())
+            if not prefix:
+                continue
+            new = prefix + m.group(1)
+            if new in used:
+                continue
+            lv.name = new
+            used.add(new)
+    except Exception as e:
+        print("[LazyIDA] lvar prefix rename failed: %s" % e)
+
+
 class HexRays_Hook(object):
     def callback(self, event, *args):
-        if event == idaapi.hxe_populating_popup:
+        if event == idaapi.hxe_maturity:
+            cfunc, new_maturity = args
+            if new_maturity == idaapi.CMAT_FINAL:
+                rename_default_lvars(cfunc)
+        elif event == idaapi.hxe_populating_popup:
             form, phandle, vu = args
             if vu.item.citype == idaapi.VDI_FUNC or (vu.item.citype == idaapi.VDI_EXPR and vu.item.e.is_expr() and vu.item.e.type.is_funcptr()):
                 idaapi.attach_action_to_popup(form, phandle, ACTION_HX_REMOVERETTYPE, None)
@@ -1305,6 +1375,14 @@ class IDB_Hook(ida_idp.IDB_Hooks):
     def __init__(self):
         ida_idp.IDB_Hooks.__init__(self)
     
+    def ti_changed(self, ea, type, fnames):
+        _clear_lvar_prefix_cache()
+        return 0
+
+    def local_types_changed(self, ltc, ordinal, name):
+        _clear_lvar_prefix_cache()
+        return 0
+
     def renamed(self, ea, new_name, is_local_name, old_name):
         """Called when a name is renamed in IDA.
         
